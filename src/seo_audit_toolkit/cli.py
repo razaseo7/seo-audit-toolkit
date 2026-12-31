@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .audit import audit_url
 from .crawler import crawl_site
+from .reporting import render_html_report
 
 
 def main() -> int:
@@ -18,11 +19,15 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=15, help="Request timeout in seconds (default: 15)")
     parser.add_argument("--json", metavar="FILE", help="Write full report as JSON; use - for stdout")
     parser.add_argument("--csv", metavar="FILE", help="In crawl mode, export crawled pages to CSV")
+    parser.add_argument("--html", metavar="FILE", help="In crawl mode, write a standalone HTML report")
     args = parser.parse_args()
     try:
         report = crawl_site(args.url, max_pages=args.max_pages, timeout=args.timeout, delay=args.delay) if args.crawl else audit_url(args.url, timeout=args.timeout)
     except (ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.html and not args.crawl:
+        print("--html requires --crawl", file=sys.stderr)
         return 1
     if args.json:
         rendered = json.dumps(report, indent=2, ensure_ascii=False)
@@ -32,10 +37,16 @@ def main() -> int:
             Path(args.json).write_text(rendered + "\n", encoding="utf-8")
             print(f"JSON report saved to {args.json}")
     elif args.crawl:
+        analysis = report["site_analysis"]
         print(f"Site crawl: {report['start_url']}")
         print(f"Pages crawled: {report['pages_crawled']}/{report['pages_limit']}")
         print(f"Internal links found: {report['internal_links_found']}")
         print(f"Broken internal links: {len(report['broken_internal_links'])}")
+        print(f"Duplicate titles: {len(analysis['duplicate_titles'])}")
+        print(f"Duplicate meta descriptions: {len(analysis['duplicate_meta_descriptions'])}")
+        print(f"Canonical issues: {len(analysis['canonical_issues'])}")
+        print(f"Orphan pages: {len(analysis['orphan_pages'])}")
+        print(f"Redirecting URLs: {len(analysis['redirects'])}")
         print(f"Crawl errors: {len(report['crawl_errors'])}")
         for item in report["broken_internal_links"]:
             print(f"- {item['source']} -> {item['target']} ({item.get('status_code') or item.get('error')})")
@@ -60,6 +71,9 @@ def main() -> int:
             writer.writeheader()
             writer.writerows(report["pages"])
         print(f"CSV report saved to {args.csv}")
+    if args.html:
+        Path(args.html).write_text(render_html_report(report), encoding="utf-8")
+        print(f"HTML report saved to {args.html}")
     return 0
 
 
