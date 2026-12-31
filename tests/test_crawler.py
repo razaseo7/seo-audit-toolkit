@@ -28,7 +28,7 @@ def test_crawl_discovers_pages_and_flags_broken_internal_links(monkeypatch):
 
     def fake_fetch(url, timeout):
         if url.endswith("/robots.txt"):
-            return 200, "User-agent: *\\nAllow: /", url, {}
+            return 200, "User-agent: *\nAllow: /", url, {}
         if url.endswith("/sitemap.xml"):
             return 404, "", url, {}
         if url == "https://example.com/":
