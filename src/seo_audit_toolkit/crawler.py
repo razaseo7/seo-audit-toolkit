@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import Counter, defaultdict, deque
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import urldefrag, urljoin, urlparse, urlunparse
@@ -12,7 +12,7 @@ from urllib.robotparser import RobotFileParser
 
 from .audit import audit_html
 
-USER_AGENT = "seo-audit-toolkit/0.2.0"
+USER_AGENT = "seo-audit-toolkit/0.3.0"
 
 
 class LinkParser(HTMLParser):
@@ -59,6 +59,46 @@ def _sitemap_locations(xml_text: str) -> tuple[list[str], list[str]]:
     return locations, (["index"] if tag == "sitemapindex" else [])
 
 
+def analyze_site(pages: list[dict], link_edges: list[dict[str, str]], start_url: str) -> dict:
+    """Find duplicate metadata, canonical problems, orphan pages and redirects."""
+    titles: dict[str, list[str]] = defaultdict(list)
+    descriptions: dict[str, list[str]] = defaultdict(list)
+    incoming = Counter(edge["target"] for edge in link_edges)
+    canonical_issues: list[dict[str, str]] = []
+    redirects: list[dict[str, str | int]] = []
+    for page in pages:
+        url = page["url"]
+        title = " ".join((page.get("title") or "").split()).casefold()
+        description = " ".join((page.get("meta_description") or "").split()).casefold()
+        if title:
+            titles[title].append(url)
+        if description:
+            descriptions[description].append(url)
+        canonical = page.get("canonical")
+        if not canonical:
+            canonical_issues.append({"url": url, "issue": "missing_canonical"})
+        else:
+            parsed = urlparse(canonical)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                canonical_issues.append({"url": url, "issue": "invalid_canonical", "canonical": canonical})
+            elif parsed.netloc.lower() != urlparse(url).netloc.lower():
+                canonical_issues.append({"url": url, "issue": "cross_host_canonical", "canonical": canonical})
+        if page.get("final_url") and _clean_url(page["final_url"]) != _clean_url(url):
+            redirects.append({"url": url, "final_url": page["final_url"], "status_code": page.get("status_code", 0)})
+
+    duplicate_titles = [{"value": value, "urls": urls} for value, urls in titles.items() if len(urls) > 1]
+    duplicate_descriptions = [{"value": value, "urls": urls} for value, urls in descriptions.items() if len(urls) > 1]
+    start = _clean_url(start_url)
+    orphans = [page["url"] for page in pages if _clean_url(page["url"]) != start and incoming[_clean_url(page["url"])] == 0]
+    return {
+        "duplicate_titles": duplicate_titles,
+        "duplicate_meta_descriptions": duplicate_descriptions,
+        "canonical_issues": canonical_issues,
+        "orphan_pages": orphans,
+        "redirects": redirects,
+    }
+
+
 def crawl_site(start_url: str, max_pages: int = 100, timeout: int = 15, delay: float = 0.5) -> dict:
     """Crawl one host, respecting robots.txt, with bounded pages and a delay."""
     parsed_start = urlparse(start_url)
@@ -81,12 +121,10 @@ def crawl_site(start_url: str, max_pages: int = 100, timeout: int = 15, delay: f
             robots.parse(robots_text.splitlines())
             sitemap_urls.extend(robots.site_maps() or [])
         elif robots_status == 404:
-            # A missing robots.txt means no published disallow rules were found.
             robots.parse(["User-agent: *", "Allow: /"])
         else:
             raise RuntimeError(f"robots.txt returned HTTP {robots_status}; crawl stopped.")
     except RuntimeError:
-        # Do not assume permission when robots.txt cannot be reached.
         raise RuntimeError("Could not retrieve robots.txt; crawl stopped to avoid ignoring site rules.")
 
     sitemap_urls.append(origin + "/sitemap.xml")
@@ -94,13 +132,12 @@ def crawl_site(start_url: str, max_pages: int = 100, timeout: int = 15, delay: f
     sitemap_errors: list[dict[str, str]] = []
     seen_sitemaps: set[str] = set()
     while sitemap_urls and len(discovered) < max_pages * 10:
-        sitemap = sitemap_urls.pop(0)
-        sitemap = _clean_url(sitemap)
+        sitemap = _clean_url(sitemap_urls.pop(0))
         if sitemap in seen_sitemaps or not _same_host(sitemap, root_host):
             continue
         seen_sitemaps.add(sitemap)
         try:
-            status, body, final_url, _headers = _fetch(sitemap, timeout)
+            status, body, _final_url, _headers = _fetch(sitemap, timeout)
             if status >= 400:
                 sitemap_errors.append({"url": sitemap, "error": f"HTTP {status}"})
                 continue
@@ -156,6 +193,8 @@ def crawl_site(start_url: str, max_pages: int = 100, timeout: int = 15, delay: f
             broken_links.append({**edge, "status_code": status})
         elif status is None and edge["target"] in visited:
             broken_links.append({**edge, "status_code": None, "error": "Could not fetch target"})
+
+    site_analysis = analyze_site(pages, link_edges, start_url)
     return {
         "start_url": start_url,
         "robots_txt": {"url": robots_url, "http_status": robots_status},
@@ -165,7 +204,9 @@ def crawl_site(start_url: str, max_pages: int = 100, timeout: int = 15, delay: f
         "pages_limit": max_pages,
         "pages": pages,
         "internal_links_found": len(link_edges),
+        "internal_link_edges": link_edges,
         "broken_internal_links": broken_links,
+        "site_analysis": site_analysis,
         "crawl_errors": crawl_errors,
         "truncated": bool(queue),
     }
