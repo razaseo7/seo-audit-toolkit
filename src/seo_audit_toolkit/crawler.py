@@ -80,9 +80,11 @@ def crawl_site(start_url: str, max_pages: int = 100, timeout: int = 15, delay: f
         if robots_status < 400:
             robots.parse(robots_text.splitlines())
             sitemap_urls.extend(robots.site_maps() or [])
-        else:
+        elif robots_status == 404:
             # A missing robots.txt means no published disallow rules were found.
             robots.parse(["User-agent: *", "Allow: /"])
+        else:
+            raise RuntimeError(f"robots.txt returned HTTP {robots_status}; crawl stopped.")
     except RuntimeError:
         # Do not assume permission when robots.txt cannot be reached.
         raise RuntimeError("Could not retrieve robots.txt; crawl stopped to avoid ignoring site rules.")
@@ -143,7 +145,10 @@ def crawl_site(start_url: str, max_pages: int = 100, timeout: int = 15, delay: f
         except (RuntimeError, ValueError) as exc:
             crawl_errors.append({"url": url, "error": str(exc)})
 
-    status_by_url = {_clean_url(page["final_url"]): page["status_code"] for page in pages}
+    status_by_url = {}
+    for page in pages:
+        status_by_url[_clean_url(page["url"])] = page["status_code"]
+        status_by_url[_clean_url(page["final_url"])] = page["status_code"]
     broken_links = []
     for edge in link_edges:
         status = status_by_url.get(edge["target"])
